@@ -13,16 +13,38 @@ options=('!strip')
 source=()
 sha256sums=()
 
+# Configurable Electron runtime:
+# Set _use_system_electron to 'true' to use a system-wide Electron package.
+# This avoids installing the heavy bundled Electron binaries (~200MB).
+_use_system_electron=false
+_electron_pkg="electron30" # The system Electron package/binary to use (e.g. electron, electron30)
+
+# Set dependency conditionally
+if [[ "$_use_system_electron" == "true" ]]; then
+    depends+=("$_electron_pkg")
+fi
+
 _get_latest_pkg_info() {
-    # Fetch the latest release version and execution ID from the auto-updater API
-    curl -sSf "https://antigravity-ide-auto-updater-974169037036.us-central1.run.app/releases" | \
-        sed -E 's/^\[\{"version":"([^"]+)","execution_id":"([^"]+)".*/\1-\2/'
+    local _js_file _ide_url
+    # Fetch the download page and find the main JS bundle
+    _js_file=$(curl -sSf --compressed https://antigravity.google/download | grep -o -E 'main-[a-zA-Z0-9]+\.js' | head -n 1)
+    if [[ -n "$_js_file" ]]; then
+        # Fetch the main JS bundle and find the latest linux-x64 Antigravity IDE tarball link
+        _ide_url=$(curl -sSf --compressed "https://antigravity.google/${_js_file}" | grep -o -E 'https?://[a-zA-Z0-9.-]+/edgedl/release2/j0qc3/antigravity/stable/[0-9.-]+/linux-x64/Antigravity%20IDE\.tar\.gz' | head -n 1)
+        if [[ -n "$_ide_url" ]]; then
+            # Extract the version and build id (e.g., 2.0.1-4861014005645312)
+            echo "${_ide_url}" | sed -n 's|.*/stable/\([^/]*\)/linux-x64/.*|\1|p'
+            return 0
+        fi
+    fi
+    # Fallback to hardcoded version if scraping fails
+    echo "2.0.1-4861014005645312"
 }
 
 pkgver() {
     local _info
     _info=$(_get_latest_pkg_info)
-    # Convert "2.0.1-5586794641752064" to "2.0.1.5586794641752064"
+    # Convert "2.0.1-4861014005645312" to "2.0.1.4861014005645312"
     echo "${_info//-/.}"
 }
 
@@ -53,35 +75,71 @@ package() {
         return 1
     fi
 
-    cp -r "$_app_dir"/* "$pkgdir/opt/antigravity/"
+    if [[ "$_use_system_electron" == "true" ]]; then
+        msg2 "Installing resources only (using system $_electron_pkg)..."
+        cp -r "$_app_dir/resources" "$pkgdir/opt/antigravity/"
+    else
+        msg2 "Installing full bundled Electron distribution..."
+        cp -r "$_app_dir"/* "$pkgdir/opt/antigravity/"
+    fi
 
     install -d "$pkgdir/usr/bin"
 
-    # Create a bash wrapper script that launches the prebuilt binary
-    cat > "$pkgdir/usr/bin/antigravity" <<'WRAPPER'
+    # Create a bash wrapper script that launches the prebuilt binary or system electron
+    cat > "$pkgdir/usr/bin/antigravity" <<WRAPPER
 #!/bin/bash
 
 set -euo pipefail
 
 # Read antigravity-specific flags
 codeflags=()
-_flags_file="${XDG_CONFIG_HOME:-$HOME/.config}/antigravity-flags.conf"
-if [[ -f "${_flags_file}" ]]; then
+_flags_file="\${XDG_CONFIG_HOME:-\$HOME/.config}/antigravity-flags.conf"
+if [[ -f "\${_flags_file}" ]]; then
     while IFS= read -r line; do
-        [[ "${line}" =~ ^[[:space:]]*# ]] && continue
-        [[ -z "${line}" ]] && continue
-        codeflags+=("${line}")
-    done < "${_flags_file}"
+        [[ "\${line}" =~ ^[[:space:]]*# ]] && continue
+        [[ -z "\${line}" ]] && continue
+        codeflags+=("\${line}")
+    done < "\${_flags_file}"
 fi
-
-# Launch the prebuilt binary with flags
-exec /opt/antigravity/antigravity-ide "${codeflags[@]}" "$@"
 WRAPPER
+
+    if [[ "$_use_system_electron" == "true" ]]; then
+        cat >> "$pkgdir/usr/bin/antigravity" <<WRAPPER
+
+# Launch using system electron
+exec "/usr/bin/$_electron_pkg" /opt/antigravity/resources/app/ "\${codeflags[@]}" "\$@"
+WRAPPER
+    else
+        cat >> "$pkgdir/usr/bin/antigravity" <<WRAPPER
+
+# Launch using bundled electron
+exec /opt/antigravity/antigravity-ide "\${codeflags[@]}" "\$@"
+WRAPPER
+    fi
+
     chmod +x "$pkgdir/usr/bin/antigravity"
 
     # Install the application icon
     msg2 "Installing application icon..."
     install -Dm644 "$pkgdir/opt/antigravity/resources/app/resources/linux/code.png" "$pkgdir/usr/share/pixmaps/antigravity.png"
+
+    # Install shell completions if present
+    if [[ -f "$pkgdir/opt/antigravity/resources/completions/bash/antigravity-ide" ]]; then
+        msg2 "Installing bash completions..."
+        mkdir -p "$pkgdir/usr/share/bash-completion/completions"
+        sed 's/antigravity-ide/antigravity/g' \
+            "$pkgdir/opt/antigravity/resources/completions/bash/antigravity-ide" \
+            > "$pkgdir/usr/share/bash-completion/completions/antigravity"
+        chmod 644 "$pkgdir/usr/share/bash-completion/completions/antigravity"
+    fi
+    if [[ -f "$pkgdir/opt/antigravity/resources/completions/zsh/_antigravity-ide" ]]; then
+        msg2 "Installing zsh completions..."
+        mkdir -p "$pkgdir/usr/share/zsh/site-functions"
+        sed 's/antigravity-ide/antigravity/g' \
+            "$pkgdir/opt/antigravity/resources/completions/zsh/_antigravity-ide" \
+            > "$pkgdir/usr/share/zsh/site-functions/_antigravity"
+        chmod 644 "$pkgdir/usr/share/zsh/site-functions/_antigravity"
+    fi
 
     # Install desktop entry
     install -d "$pkgdir/usr/share/applications"
@@ -98,3 +156,4 @@ MimeType=x-scheme-handler/antigravity;
 X-KDE-Protocols=antigravity;
 EOF
 }
+
