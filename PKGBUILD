@@ -1,6 +1,6 @@
 # Maintainer: Mufaro <contact@mufaro.dev>
 pkgname=antigravity-bin
-pkgver=2.1.1.6123990880747520
+pkgver=2.5.5.4923483625488384
 pkgrel=1
 pkgdesc="Google Antigravity - Agentic Development Platform (Pre-built Binary)"
 arch=('x86_64')
@@ -24,40 +24,59 @@ if [[ "$_use_system_electron" == "true" ]]; then
     depends+=("$_electron_pkg")
 fi
 
-_get_latest_pkg_info() {
-    local _js_file _ide_url
-    # Fetch the download page and find the main JS bundle
-    _js_file=$(curl -sSf --compressed https://antigravity.google/download | grep -o -E 'main-[a-zA-Z0-9]+\.js' | head -n 1)
-    if [[ -n "$_js_file" ]]; then
-        # Fetch the main JS bundle and find the latest linux-x64 Antigravity IDE tarball link
-        _ide_url=$(curl -sSf --compressed "https://antigravity.google/${_js_file}" | grep -o -E 'https?://[a-zA-Z0-9.-]+/edgedl/release2/j0qc3/antigravity/stable/[0-9.-]+/linux-x64/Antigravity%20IDE\.tar\.gz' | head -n 1)
-        if [[ -n "$_ide_url" ]]; then
-            # Extract the version and build id (e.g., 2.0.1-4861014005645312)
-            echo "${_ide_url}" | sed -n 's|.*/stable/\([^/]*\)/linux-x64/.*|\1|p'
-            return 0
-        fi
+_get_latest_pkg_url() {
+    local _page_html _ide_url _js
+    # Fetch download page HTML
+    _page_html=$(curl -sSf --compressed https://antigravity.google/download 2>/dev/null)
+    
+    # 1. Search directly in download page HTML for linux-x64 Antigravity IDE tarball link (excluding hub)
+    _ide_url=$(echo "$_page_html" | grep -o -E 'https?://[^"'\''>]+/linux-x64/[^"'\''>]+\.tar\.gz' | grep -v 'antigravity-hub' | head -n 1)
+
+    # 2. If not found in HTML directly, search referenced JS scripts
+    if [[ -z "$_ide_url" ]]; then
+        for _js in $(echo "$_page_html" | grep -o -E '(/_astro/|/assets/|/)[a-zA-Z0-9_-]+\.js' | sort -u); do
+            [[ "$_js" != http* ]] && _js="https://antigravity.google${_js}"
+            _ide_url=$(curl -sSf --compressed "$_js" 2>/dev/null | grep -o -E 'https?://[^"'\''>]+/linux-x64/[^"'\''>]+\.tar\.gz' | grep -v 'antigravity-hub' | head -n 1)
+            [[ -n "$_ide_url" ]] && break
+        done
     fi
-    # Fallback to hardcoded version if scraping fails
-    echo "2.0.1-4861014005645312"
+
+    if [[ -n "$_ide_url" ]]; then
+        echo "$_ide_url"
+        return 0
+    fi
+
+    # Fallback URL if scraping fails
+    echo "https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable/2.5.5-4923483625488384/linux-x64/Antigravity%20IDE.tar.gz"
+}
+
+_get_latest_pkg_info() {
+    local _url _info
+    _url=$(_get_latest_pkg_url)
+    _info=$(echo "$_url" | sed -n 's|.*/\([^/]*\)/linux-x64/.*|\1|p')
+    if [[ -n "$_info" ]]; then
+        echo "$_info"
+    else
+        echo "2.5.5-4923483625488384"
+    fi
 }
 
 pkgver() {
     local _info
     _info=$(_get_latest_pkg_info)
-    # Convert "2.0.1-4861014005645312" to "2.0.1.4861014005645312"
+    # Convert "2.5.5-4923483625488384" to "2.5.5.4923483625488384"
     echo "${_info//-/.}"
 }
 
 prepare() {
-    local _info _ver _buildid _tar_url _tar_file
+    local _tar_url _info _tar_file
 
+    _tar_url=$(_get_latest_pkg_url)
     _info=$(_get_latest_pkg_info)
-    _ver=$(echo "$_info" | cut -d'-' -f1)
-    _buildid=$(echo "$_info" | cut -d'-' -f2)
-    _tar_url="https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/stable/${_ver}-${_buildid}/linux-x64/Antigravity%20IDE.tar.gz"
     _tar_file="${srcdir}/Antigravity.tar.gz"
 
-    msg2 "Downloading latest tarball: ${_ver}-${_buildid}"
+    msg2 "Downloading latest tarball version: ${_info}"
+    msg2 "From URL: ${_tar_url//%/%%}"
     curl -fSL -o "$_tar_file" "$_tar_url"
 
     msg2 "Extracting tarball..."
