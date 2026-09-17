@@ -1,7 +1,7 @@
 # Maintainer: Mufaro <contact@mufaro.dev>
 pkgname=antigravity-bin
 pkgver=2.14.0.5449404535144448
-pkgrel=1
+pkgrel=2
 pkgdesc="Google Antigravity - Agentic Development Platform (Pre-built Binary)"
 arch=('x86_64')
 url="https://antigravity.google/"
@@ -18,7 +18,7 @@ sha256sums=()
 # This avoids installing the heavy bundled Electron binaries (~200MB).
 # Defaults can be overridden via environment variables during makepkg invocation.
 : "${_use_system_electron:=true}"
-: "${_electron_pkg:=electron42}" # The system Electron package/binary to use (e.g. electron42)
+: "${_electron_pkg:=electron41}" # The system Electron package/binary to use (e.g. electron41)
 
 # Set dependency conditionally
 if [[ "$_use_system_electron" == "true" ]]; then
@@ -180,22 +180,63 @@ package() {
         msg2 "Installing resources only (using system $_electron_pkg)..."
         cp -a "$_app_dir/resources" "$pkgdir/opt/antigravity/"
 
-        # Provide a launcher helper that overrides process.resourcesPath so that
-        # bundled components (such as language_server) are correctly resolved under system electron
+        ln -sf /usr/bin/antigravity "$pkgdir/opt/antigravity/antigravity"
+
+        # Provide a launcher helper that sets identity and paths under system electron
         cat > "$pkgdir/opt/antigravity/antigravity.js" <<'EOF'
+const { app } = require('electron');
 const path = require('path');
+const fs = require('fs');
+
+const name = 'Antigravity';
 const resourcesDir = path.join(__dirname, 'resources');
+const appPath = path.join(resourcesDir, 'app.asar');
+
+// Change command name in /proc/self/comm
+try {
+  const fd = fs.openSync('/proc/self/comm', fs.constants.O_WRONLY);
+  fs.writeSync(fd, 'antigravity');
+  fs.closeSync(fd);
+} catch {}
+
+// Remove antigravity.js from process.argv so process.argv[0] remains the executable
+const entryIdx = process.argv.findIndex((arg) => arg.endsWith('/antigravity.js') || arg === 'antigravity.js');
+if (entryIdx > 0) {
+  process.argv.splice(entryIdx, 1);
+}
+
+// Set application paths and identity
+app.setAppPath(appPath);
+app.setName(name);
+app.setDesktopName('antigravity.desktop');
+app.setPath('userData', path.join(app.getPath('appData'), name));
+app.setPath('userCache', path.join(app.getPath('cache'), name));
+
+try {
+  const packageJson = JSON.parse(fs.readFileSync(path.join(appPath, 'package.json'), 'utf8'));
+  if (packageJson.version) {
+    app.setVersion(packageJson.version);
+  }
+} catch {}
+
 Object.defineProperty(process, 'resourcesPath', {
-    value: resourcesDir,
-    configurable: true,
-    writable: true
+  value: resourcesDir,
+  configurable: true,
+  writable: true,
 });
-require(path.join(resourcesDir, 'app.asar'));
+
+require(appPath);
 EOF
     else
         msg2 "Installing full bundled Electron distribution..."
         cp -a "$_app_dir"/* "$pkgdir/opt/antigravity/"
     fi
+
+    # Compatibility symlinks for tools expecting standard Debian or FHS paths
+    install -d "$pkgdir/usr/share"
+    ln -sf /opt/antigravity "$pkgdir/usr/share/antigravity"
+    install -d "$pkgdir/opt/antigravity/bin"
+    ln -sf /usr/bin/antigravity "$pkgdir/opt/antigravity/bin/antigravity"
 
     # Install license files
     msg2 "Installing license files..."
@@ -225,9 +266,167 @@ _flags_file="\${XDG_CONFIG_HOME:-\$HOME/.config}/antigravity-flags.conf"
 if [[ -f "\${_flags_file}" ]]; then
     while IFS= read -r line; do
         [[ "\${line}" =~ ^[[:space:]]*# ]] && continue
-        [[ -z "\${line}" ]] && continue
+        [[ "\${line}" =~ ^[[:space:]]*$ ]] && continue
         codeflags+=("\${line}")
     done < "\${_flags_file}"
+fi
+
+_cleanup_antigravity_processes() {
+    local my_pid="\$\$"
+    # Find all root PIDs belonging to Antigravity:
+    # 1. language_server and webm_encoder
+    # 2. chrome_crashpad_handler configured for Antigravity
+    # 3. Antigravity Electron/utility processes (matching /opt/antigravity or user-data-dir)
+    # Note: explicitly exclude Antigravity IDE processes to prevent colliding with the IDE
+    local roots
+    roots=\$(pgrep -u "\$UID" -f "electron.*[ /]opt/antigravity(/| )|/opt/antigravity/(bin/)?antigravity|/opt/antigravity/resources/bin/language_server|/opt/antigravity/resources/bin/webm_encoder|chrome_crashpad_handler.*[aA]ntigravity|--user-data-dir=.*[aA]ntigravity" 2>/dev/null | grep -vw "\$my_pid" || true)
+    if [[ -n "\$roots" ]]; then
+        roots=\$(ps -o pid=,args= -p \$roots 2>/dev/null | grep -v -E "antigravity-ide|Antigravity IDE" | awk '{print \$1}' || true)
+    fi
+
+    if [[ -n "\$roots" ]]; then
+        # Recursively collect all descendant processes (e.g. child workers, language servers, spawned daemons)
+        local pids
+        pids=\$(ps -eo pid,ppid 2>/dev/null | awk -v r="\$roots" '
+            BEGIN {
+                split(r, root_arr, " ")
+                for (i in root_arr) roots[root_arr[i]] = 1
+            }
+            NR > 1 {
+                parent[\$1] = \$2
+                children[\$2] = children[\$2] " " \$1
+            }
+            function walk(p,    arr, i) {
+                split(children[p], arr, " ")
+                for (i in arr) {
+                    if (arr[i] != "" && !(arr[i] in visited)) {
+                        visited[arr[i]] = 1
+                        print arr[i]
+                        walk(arr[i])
+                    }
+                }
+            }
+            END {
+                for (root in roots) {
+                    if (!(root in visited)) {
+                        visited[root] = 1
+                        print root
+                        walk(root)
+                    }
+                }
+            }
+        ' 2>/dev/null | grep -vw "\$my_pid" || true)
+
+        if [[ -n "\$pids" ]]; then
+            # Double check none of the collected pids belong to Antigravity IDE
+            local safe_pids
+            safe_pids=\$(ps -o pid=,args= -p \$pids 2>/dev/null | grep -v -E "antigravity-ide|Antigravity IDE" | awk '{print \$1}' || true)
+            if [[ -n "\$safe_pids" ]]; then
+                # Send SIGTERM first for graceful process termination
+                kill -TERM \$safe_pids 2>/dev/null || true
+
+                # Wait up to 2.5s for graceful process termination
+                local deadline=\$((SECONDS + 3))
+                while (( SECONDS < deadline )); do
+                    local any_alive=false
+                    for p in \$safe_pids; do
+                        if kill -0 "\$p" 2>/dev/null; then
+                            any_alive=true
+                            break
+                        fi
+                    done
+                    [[ "\$any_alive" == "false" ]] && break
+                    sleep 0.2
+                done
+
+                # Force terminate any remaining stubborn processes
+                local stubborn=""
+                for p in \$safe_pids; do
+                    if kill -0 "\$p" 2>/dev/null; then
+                        stubborn+="\$p "
+                    fi
+                done
+                if [[ -n "\$stubborn" ]]; then
+                    kill -KILL \$stubborn 2>/dev/null || true
+                fi
+            fi
+        fi
+    fi
+
+    # Clean up stale lockfiles
+    local config_dir="\${XDG_CONFIG_HOME:-\$HOME/.config}/Antigravity"
+    rm -f "\$config_dir/SingletonLock" "\$config_dir/SingletonCookie" "\$config_dir/SingletonSocket" 2>/dev/null || true
+}
+
+_is_main_gui_running() {
+    local lock_file="\${XDG_CONFIG_HOME:-\$HOME/.config}/Antigravity/SingletonLock"
+    if [[ -L "\$lock_file" || -f "\$lock_file" ]]; then
+        local target pid
+        target=\$(readlink "\$lock_file" 2>/dev/null || true)
+        pid="\${target##*-}"
+        if [[ -n "\$pid" && "\$pid" =~ ^[0-9]+$ ]] && kill -0 "\$pid" 2>/dev/null; then
+            if [[ -f "/proc/\$pid/cmdline" ]] && tr '\0' ' ' < "/proc/\$pid/cmdline" | grep -v -E "antigravity-ide|Antigravity IDE" | grep -q -E "Antigravity|/opt/antigravity"; then
+                return 0
+            fi
+        fi
+    fi
+    # Check if main Electron window process is still active (excluding zygotes, utilities, extensions, subshells, and IDE)
+    local my_pid="\$\$"
+    if pgrep -u "\$UID" -f "electron.*[ /]opt/antigravity(/| )|/opt/antigravity/antigravity" -a 2>/dev/null | grep -v -E "antigravity-ide|Antigravity IDE" | grep -v -- "--type=" | grep -vw "\$my_pid" | grep -q .; then
+        return 0
+    fi
+    return 1
+}
+
+# Handle explicit CLI shutdown/cleanup commands
+for arg in "\$@"; do
+    case "\$arg" in
+        --shutdown|--kill|--clean-exit)
+            echo "Terminating all Antigravity processes and background daemons..."
+            _cleanup_antigravity_processes
+            echo "All Antigravity background processes terminated."
+            exit 0
+            ;;
+    esac
+done
+
+_is_cli_only=false
+for arg in "\$@"; do
+    case "\$arg" in
+        -h|--help|-v|--version)
+            _is_cli_only=true
+            break
+            ;;
+    esac
+done
+
+_was_running=false
+if _is_main_gui_running; then
+    _was_running=true
+fi
+
+# Spawn detached background lifecycle supervisor if this is a new GUI session
+if [[ "\$_was_running" == "false" && "\$_is_cli_only" == "false" ]]; then
+    (
+        trap "" HUP
+        # Wait up to 10s for the primary window/process to appear
+        for _ in {1..50}; do
+            _is_main_gui_running && break
+            sleep 0.2
+        done
+        # If the GUI started, monitor it until all windows close
+        if _is_main_gui_running; then
+            while _is_main_gui_running; do
+                sleep 2
+            done
+            # Wait grace period after windows close to allow normal shutdown
+            sleep 2
+            # Re-verify that no new GUI instance was opened during the grace period
+            if ! _is_main_gui_running; then
+                _cleanup_antigravity_processes
+            fi
+        fi
+    ) </dev/null >/dev/null 2>&1 &
 fi
 WRAPPER
 

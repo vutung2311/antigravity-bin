@@ -1,7 +1,7 @@
 pkgbase = antigravity-bin
 	pkgdesc = Google Antigravity - Agentic Development Platform (Pre-built Binary)
 	pkgver = 2.14.0.5449404535144448
-	pkgrel = 1
+	pkgrel = 2
 	url = https://antigravity.google/
 	arch = x86_64
 	license = Proprietary
@@ -14,7 +14,7 @@ pkgbase = antigravity-bin
 	depends = libxtst
 	depends = xdg-utils
 	depends = libsecret
-	depends = electron42
+	depends = electron41
 	options = !strip
 
 pkgname = antigravity-bin
