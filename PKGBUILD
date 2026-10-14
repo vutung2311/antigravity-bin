@@ -1,7 +1,7 @@
 # Maintainer: Mufaro <contact@mufaro.dev>
 pkgname=antigravity-bin
-pkgver=2.14.0.5449404535144448
-pkgrel=2
+pkgver=2.23.1.6348059836284928
+pkgrel=1
 pkgdesc="Google Antigravity - Agentic Development Platform (Pre-built Binary)"
 arch=('x86_64')
 url="https://antigravity.google/"
@@ -35,87 +35,60 @@ _fetch_url() {
         "$@"
 }
 
+_hub_base="https://storage.googleapis.com/antigravity-public/antigravity-hub"
+_releases_api="https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/releases"
+
+_hub_url_for() {
+    echo "${_hub_base}/$1/linux-x64/Antigravity.tar.gz"
+}
+
+# Print "<version>-<execution_id>" candidates, newest first
+_list_release_candidates() {
+    {
+        # 1. Canonical Antigravity Hub auto-updater releases API
+        _fetch_url "$_releases_api" 2>/dev/null |
+            grep -o -E '"version":"[^"]+","execution_id":"[^"]+"' |
+            sed -E 's/"version":"([^"]+)","execution_id":"([^"]+)"/\1-\2/'
+        # 2. Hub tarball links on the download page (excludes "Antigravity IDE")
+        _fetch_url https://antigravity.google/download 2>/dev/null |
+            grep -o -E 'antigravity-hub/[^/"]+/linux-x64/Antigravity\.tar\.gz' |
+            sed -E 's|antigravity-hub/([^/]+)/.*|\1|'
+    } | grep -E '^[0-9]+(\.[0-9]+)*-[0-9]+$' | sort -uVr
+}
+
 _get_latest_pkg_url() {
+    # prepare() and pkgver() run in separate subshells, so share the result through
+    # a file, but only for the current build: anything older than 30 minutes is stale.
     local _cache_file="${srcdir:-${XDG_CACHE_HOME:-$HOME/.cache}}/.antigravity_url_cache"
-    if [[ -s "$_cache_file" ]]; then
+    if [[ -s "$_cache_file" && -n "$(find "$_cache_file" -mmin -30 2>/dev/null)" ]]; then
         cat "$_cache_file"
         return 0
     fi
 
-    local _api_info="" _page_html="" _hub_url="" _js
-    local _fallback_url="https://storage.googleapis.com/antigravity-public/antigravity-hub/2.14.0-5449404535144448/linux-x64/Antigravity.tar.gz"
-
-    # 1. Query canonical Antigravity Hub auto-updater releases API
-    _api_info=$(_fetch_url --max-time 8 "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/releases" 2>/dev/null | \
-        grep -o -E '"version":"[^"]+","execution_id":"[^"]+"' | head -n 1 | \
-        sed -E 's/"version":"([^"]+)","execution_id":"([^"]+)"/\1-\2/' || true)
-
-    # 2. Fetch download page HTML
-    _page_html=$(_fetch_url https://antigravity.google/download 2>/dev/null || true)
-
-    # 3. Search directly in download page HTML for linux-x64 Antigravity Hub tarball link (excluding IDE)
-    if [[ -n "$_page_html" ]]; then
-        _hub_url=$(echo "$_page_html" | grep -o -E 'https?://[^"'\''>]+/linux-x64/[^"'\''>]+\.tar\.gz' | grep 'antigravity-hub' | head -n 1 || true)
-        if [[ -z "$_hub_url" ]]; then
-            _hub_url=$(echo "$_page_html" | grep -o -E 'https?://[^"'\''>]+/linux-x64/[^"'\''>]+\.tar\.gz' | grep -v -i 'ide' | head -n 1 || true)
-        fi
-
-        # 4. If not found in HTML directly, search referenced JS scripts
-        if [[ -z "$_hub_url" ]]; then
-            for _js in $(echo "$_page_html" | grep -o -E '(/_astro/|/assets/|/)[a-zA-Z0-9_-]+\.js' | sort -u); do
-                [[ "$_js" != http* ]] && _js="https://antigravity.google${_js}"
-                _hub_url=$(_fetch_url "$_js" 2>/dev/null | grep -o -E 'https?://[^"'\''>]+/linux-x64/[^"'\''>]+\.tar\.gz' | grep 'antigravity-hub' | head -n 1 || true)
-                [[ -z "$_hub_url" ]] && _hub_url=$(_fetch_url "$_js" 2>/dev/null | grep -o -E 'https?://[^"'\''>]+/linux-x64/[^"'\''>]+\.tar\.gz' | grep -v -i 'ide' | head -n 1 || true)
-                [[ -n "$_hub_url" ]] && break
-            done
-        fi
-    fi
-
-    # Determine highest version candidate between API and scraped URL
-    local _html_info="" _best_info=""
-    if [[ -n "$_hub_url" ]]; then
-        _html_info=$(echo "$_hub_url" | sed -n 's|.*/\([^/]*\)/linux-x64/.*|\1|p')
-    fi
-
-    local _candidates=()
-    [[ -n "$_api_info" ]] && _candidates+=("$_api_info")
-    [[ -n "$_html_info" ]] && _candidates+=("$_html_info")
-
-    if ((${#_candidates[@]} > 0)); then
-        _best_info=$(printf '%s\n' "${_candidates[@]}" | sort -uV | tail -n 1)
-    fi
-
-    if [[ -n "$_best_info" ]]; then
-        mkdir -p "$(dirname "$_cache_file")" 2>/dev/null || true
-        if [[ "$_best_info" == "$_html_info" && -n "$_hub_url" ]]; then
-            echo "$_hub_url" > "$_cache_file" 2>/dev/null || true
-            echo "$_hub_url"
+    local _info _url
+    for _info in $(_list_release_candidates); do
+        _url=$(_hub_url_for "$_info")
+        # Pick the newest release whose tarball is actually published
+        if _fetch_url -I -o /dev/null "$_url" 2>/dev/null; then
+            mkdir -p "$(dirname "$_cache_file")" 2>/dev/null || true
+            echo "$_url" > "$_cache_file" 2>/dev/null || true
+            echo "$_url"
             return 0
         fi
-        local _resolved_url="https://storage.googleapis.com/antigravity-public/antigravity-hub/${_best_info}/linux-x64/Antigravity.tar.gz"
-        echo "$_resolved_url" > "$_cache_file" 2>/dev/null || true
-        echo "$_resolved_url"
-        return 0
-    fi
+    done
 
-    echo "$_fallback_url"
+    # Discovery failed (offline?): fall back to the version recorded in this PKGBUILD
+    _hub_url_for "${pkgver%.*}-${pkgver##*.}"
 }
 
 _get_latest_pkg_info() {
-    local _url _info
-    _url=$(_get_latest_pkg_url)
-    _info=$(echo "$_url" | sed -n 's|.*/\([^/]*\)/linux-x64/.*|\1|p')
-    if [[ "$_info" =~ ^[0-9]+\.[0-9]+ ]]; then
-        echo "$_info"
-    else
-        echo "2.14.0-5449404535144448"
-    fi
+    _get_latest_pkg_url | sed -n 's|.*/\([^/]*\)/linux-x64/.*|\1|p'
 }
 
 pkgver() {
     local _info
     _info=$(_get_latest_pkg_info)
-    # Convert "2.14.0-5449404535144448" to "2.14.0.5449404535144448"
+    # Convert "2.23.1-6348059836284928" to "2.23.1.6348059836284928"
     echo "${_info//-/.}"
 }
 
@@ -125,6 +98,9 @@ prepare() {
     _tar_url=$(_get_latest_pkg_url)
     _info=$(_get_latest_pkg_info)
     _tar_file="${srcdir}/Antigravity-${_info}.tar.gz"
+
+    # Drop tarballs left over from previous versions
+    find "$srcdir" -maxdepth 1 -name 'Antigravity-*.tar.gz' ! -name "${_tar_file##*/}" -delete
 
     # Check if archive already exists and is a valid gzip tarball
     if [[ -f "$_tar_file" ]] && tar -tzf "$_tar_file" >/dev/null 2>&1; then
