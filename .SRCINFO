@@ -1,6 +1,6 @@
 pkgbase = antigravity-bin
 	pkgdesc = Google Antigravity - Agentic Development Platform (Pre-built Binary)
-	pkgver = 2.23.1.6348059836284928
+	pkgver = 2.39.0.6460267027103744
 	pkgrel = 1
 	url = https://antigravity.google/
 	arch = x86_64

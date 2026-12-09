@@ -1,6 +1,139 @@
 # Maintainer: Mufaro <contact@mufaro.dev>
+# Local rolling PKGBUILD: resolves the latest published Antigravity (Hub)
+# build at parse time so makepkg never rewrites this file.
+# Pin a specific build with:
+#   ANTIGRAVITY_VERSION=2.39.0 makepkg -si
+#   ANTIGRAVITY_VERSION=2.39.0-6460267027103744 makepkg -si
+
 pkgname=antigravity-bin
-pkgver=2.23.1.6348059836284928
+
+_hub_base="https://storage.googleapis.com/antigravity-public/antigravity-hub"
+_manifest_url="https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-x64-linux.yml"
+_releases_api="https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/releases"
+_download_url="https://antigravity.google/download"
+_offline_cache="${XDG_CACHE_HOME:-$HOME/.cache}/antigravity-bin/latest"
+
+_fetch_url() {
+    curl -sSfL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 5 \
+        --max-time 15 \
+        --retry 2 \
+        --retry-delay 1 \
+        -H "User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0" \
+        "$@"
+}
+
+_hub_url_for() {
+    echo "${_hub_base}/$1/linux-x64/Antigravity.tar.gz"
+}
+
+# Print "<version>-<execution_id> <url>" candidates, newest semver first (ties broken by source priority)
+_list_release_candidates() {
+    local _idx=0 _info _url
+    {
+        # 1. Canonical Antigravity Hub auto-updater Electron manifest
+        _info=$(_fetch_url --compressed "$_manifest_url" 2>/dev/null |
+            grep -o -E 'antigravity-hub/[0-9]+(\.[0-9]+)*-[0-9]+/linux-x64/' |
+            head -n 1 |
+            sed -E 's|antigravity-hub/([^/]+)/.*|\1|' || true)
+        if [[ -n "$_info" ]]; then
+            _idx=$((_idx + 1))
+            printf '%s %d %s %s\n' "${_info%%-*}" "$_idx" "$_info" "$(_hub_url_for "$_info")"
+        fi
+
+        # 2. Direct Hub tarball links on the download page (excludes "Antigravity IDE")
+        while IFS= read -r _url; do
+            [[ -z "$_url" ]] && continue
+            _info=$(printf '%s\n' "$_url" |
+                sed -nE 's|.*/([0-9]+(\.[0-9]+)*-[0-9]+)/linux-x64/Antigravity\.tar\.gz$|\1|p')
+            if [[ -n "$_info" ]]; then
+                _idx=$((_idx + 1))
+                printf '%s %d %s %s\n' "${_info%%-*}" "$_idx" "$_info" "$_url"
+            fi
+        done < <(
+            _fetch_url --compressed "$_download_url" 2>/dev/null |
+                grep -o -E 'https://[^"'\''>[:space:]]+/linux-x64/Antigravity\.tar\.gz' |
+                grep -viE 'antigravity-ide|Antigravity(%20|[ _-])IDE' |
+                awk '!seen[$0]++' || true
+        )
+
+        # 3. Canonical Antigravity Hub auto-updater releases JSON API
+        while IFS= read -r _info; do
+            [[ -z "$_info" ]] && continue
+            _idx=$((_idx + 1))
+            printf '%s %d %s %s\n' "${_info%%-*}" "$_idx" "$_info" "$(_hub_url_for "$_info")"
+        done < <(
+            _fetch_url --compressed "$_releases_api" 2>/dev/null |
+                awk -v RS='}' '
+                    {
+                        ver=""; eid=""
+                        if (match($0, /"version"[[:space:]]*:[[:space:]]*"([^"]+)"/, v)) ver=v[1]
+                        if (match($0, /"execution_id"[[:space:]]*:[[:space:]]*"([^"]+)"/, e)) eid=e[1]
+                        if (ver ~ /^[0-9]+(\.[0-9]+)*$/ && eid ~ /^[0-9]+$/) print ver "-" eid
+                    }
+                ' || true
+        )
+    } | LC_ALL=C sort -k1,1Vr -k2,2n | awk '!seen[$3, $4]++ { print $3 " " $4 }'
+}
+
+# makepkg sources this file more than once per build (including re-exec under fakeroot).
+# Export the resolved build once per invocation so all passes agree without re-querying.
+_resolve_release() {
+    local _pin="${ANTIGRAVITY_VERSION:-}"
+    if [[ -n "${_ANTIGRAVITY_RESOLVED:-}" && "${_ANTIGRAVITY_RESOLVED_PIN:-}" == "$_pin" ]]; then
+        return 0
+    fi
+
+    local _info="" _url="" _cand_info _cand_url
+    if [[ -n "$_pin" ]]; then
+        if [[ "$_pin" =~ ^[0-9]+(\.[0-9]+)*-[0-9]+$ ]]; then
+            _info="$_pin"
+            _url=$(_hub_url_for "$_info")
+        elif [[ "$_pin" =~ ^([0-9]+(\.[0-9]+)+)\.([0-9]{10,})$ ]]; then
+            _info="${BASH_REMATCH[1]}-${BASH_REMATCH[3]}"
+            _url=$(_hub_url_for "$_info")
+        elif [[ "$_pin" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+            while read -r _cand_info _cand_url; do
+                if [[ "$_cand_info" == "${_pin}-"* ]] && _fetch_url --head -o /dev/null "$_cand_url" 2>/dev/null; then
+                    _info="$_cand_info"
+                    _url="$_cand_url"
+                    break
+                fi
+            done < <(_list_release_candidates)
+        fi
+    else
+        while read -r _cand_info _cand_url; do
+            if _fetch_url --head -o /dev/null "$_cand_url" 2>/dev/null; then
+                _info="$_cand_info"
+                _url="$_cand_url"
+                mkdir -p "${_offline_cache%/*}" 2>/dev/null &&
+                    printf '%s %s\n' "$_info" "$_url" > "$_offline_cache" 2>/dev/null || true
+                break
+            fi
+        done < <(_list_release_candidates)
+
+        if [[ -z "$_info" && -s "$_offline_cache" ]]; then
+            read -r _cand_info _cand_url < "$_offline_cache" || true
+            if [[ "$_cand_info" =~ ^[0-9]+(\.[0-9]+)*-[0-9]+$ && "$_cand_url" == https://* ]]; then
+                echo "==> WARNING: Could not reach upstream; reusing cached Antigravity release ${_cand_info}." >&2
+                _info="$_cand_info"
+                _url="$_cand_url"
+            fi
+        fi
+    fi
+
+    if [[ -n "$_info" && -n "$_url" ]]; then
+        export _ANTIGRAVITY_RESOLVED="${_info} ${_url}"
+        export _ANTIGRAVITY_RESOLVED_PIN="$_pin"
+    else
+        unset _ANTIGRAVITY_RESOLVED _ANTIGRAVITY_RESOLVED_PIN
+    fi
+}
+
+_resolve_release
+read -r _release_info _tar_url <<<"${_ANTIGRAVITY_RESOLVED:-}" || true
+pkgver="${_release_info//-/.}"
+pkgver="${pkgver:?could not resolve the latest Antigravity release (offline?); set ANTIGRAVITY_VERSION=<ver>-<execution_id>}"
 pkgrel=1
 pkgdesc="Google Antigravity - Agentic Development Platform (Pre-built Binary)"
 arch=('x86_64')
@@ -25,91 +158,23 @@ if [[ "$_use_system_electron" == "true" ]]; then
     depends+=("$_electron_pkg")
 fi
 
-_fetch_url() {
-    curl -sSfL --compressed \
-        --connect-timeout 10 \
-        --max-time 30 \
-        --retry 3 \
-        --retry-delay 1 \
-        -H "User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0" \
-        "$@"
-}
-
-_hub_base="https://storage.googleapis.com/antigravity-public/antigravity-hub"
-_releases_api="https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/releases"
-
-_hub_url_for() {
-    echo "${_hub_base}/$1/linux-x64/Antigravity.tar.gz"
-}
-
-# Print "<version>-<execution_id>" candidates, newest first
-_list_release_candidates() {
-    {
-        # 1. Canonical Antigravity Hub auto-updater releases API
-        _fetch_url "$_releases_api" 2>/dev/null |
-            grep -o -E '"version":"[^"]+","execution_id":"[^"]+"' |
-            sed -E 's/"version":"([^"]+)","execution_id":"([^"]+)"/\1-\2/'
-        # 2. Hub tarball links on the download page (excludes "Antigravity IDE")
-        _fetch_url https://antigravity.google/download 2>/dev/null |
-            grep -o -E 'antigravity-hub/[^/"]+/linux-x64/Antigravity\.tar\.gz' |
-            sed -E 's|antigravity-hub/([^/]+)/.*|\1|'
-    } | grep -E '^[0-9]+(\.[0-9]+)*-[0-9]+$' | sort -uVr
-}
-
-_get_latest_pkg_url() {
-    # prepare() and pkgver() run in separate subshells, so share the result through
-    # a file, but only for the current build: anything older than 30 minutes is stale.
-    local _cache_file="${srcdir:-${XDG_CACHE_HOME:-$HOME/.cache}}/.antigravity_url_cache"
-    if [[ -s "$_cache_file" && -n "$(find "$_cache_file" -mmin -30 2>/dev/null)" ]]; then
-        cat "$_cache_file"
-        return 0
-    fi
-
-    local _info _url
-    for _info in $(_list_release_candidates); do
-        _url=$(_hub_url_for "$_info")
-        # Pick the newest release whose tarball is actually published
-        if _fetch_url -I -o /dev/null "$_url" 2>/dev/null; then
-            mkdir -p "$(dirname "$_cache_file")" 2>/dev/null || true
-            echo "$_url" > "$_cache_file" 2>/dev/null || true
-            echo "$_url"
-            return 0
-        fi
-    done
-
-    # Discovery failed (offline?): fall back to the version recorded in this PKGBUILD
-    _hub_url_for "${pkgver%.*}-${pkgver##*.}"
-}
-
-_get_latest_pkg_info() {
-    _get_latest_pkg_url | sed -n 's|.*/\([^/]*\)/linux-x64/.*|\1|p'
-}
-
-pkgver() {
-    local _info
-    _info=$(_get_latest_pkg_info)
-    # Convert "2.23.1-6348059836284928" to "2.23.1.6348059836284928"
-    echo "${_info//-/.}"
-}
-
 prepare() {
-    local _tar_url _info _tar_file
+    local _tar_file="${srcdir}/Antigravity-${_release_info}.tar.gz"
 
-    _tar_url=$(_get_latest_pkg_url)
-    _info=$(_get_latest_pkg_info)
-    _tar_file="${srcdir}/Antigravity-${_info}.tar.gz"
-
-    # Drop tarballs left over from previous versions
+    # Drop legacy cache file and tarballs left over from previous versions
+    rm -f "$srcdir/.antigravity_url_cache"
     find "$srcdir" -maxdepth 1 -name 'Antigravity-*.tar.gz' ! -name "${_tar_file##*/}" -delete
 
     # Check if archive already exists and is a valid gzip tarball
     if [[ -f "$_tar_file" ]] && tar -tzf "$_tar_file" >/dev/null 2>&1; then
         msg2 "Found existing valid archive: ${_tar_file##*/}, skipping re-download."
     else
-        msg2 "Downloading latest tarball version: ${_info}"
+        msg2 "Downloading latest tarball version: ${_release_info}"
         msg2 "From URL: ${_tar_url//%/%%}"
         # Attempt resumable download
         if ! curl -fSL -# \
+            --proto '=https' \
+            --proto-redir '=https' \
             --connect-timeout 15 \
             --retry 3 \
             --retry-delay 2 \
@@ -118,6 +183,8 @@ prepare() {
             msg2 "Resume failed or server rejected byte ranges; retrying clean download..."
             rm -f "$_tar_file"
             curl -fSL -# \
+                --proto '=https' \
+                --proto-redir '=https' \
                 --connect-timeout 15 \
                 --retry 3 \
                 --retry-delay 2 \
