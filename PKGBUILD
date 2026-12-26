@@ -4,6 +4,7 @@
 # Pin a specific build with:
 #   ANTIGRAVITY_VERSION=2.39.0 makepkg -si
 #   ANTIGRAVITY_VERSION=2.39.0-6460267027103744 makepkg -si
+#   ANTIGRAVITY_OFFLINE=1 makepkg -si  (reuse last cached release when offline)
 
 pkgname=antigravity-bin
 
@@ -25,6 +26,26 @@ _fetch_url() {
 
 _hub_url_for() {
     echo "${_hub_base}/$1/linux-x64/Antigravity.tar.gz"
+}
+
+_is_official_tar_url() {
+    [[ "$1" =~ ^https://storage\.googleapis\.com/antigravity-public/antigravity-hub/[0-9]+(\.[0-9]+)*-[0-9]+/linux-x64/Antigravity\.tar\.gz$ ]]
+}
+
+# HEAD-check an official GCS tarball URL without following HTTP redirects
+_head_official_url() {
+    _is_official_tar_url "$1" || return 1
+    curl -sSf --proto '=https' \
+        --connect-timeout 5 \
+        --max-time 15 \
+        --retry 2 \
+        --retry-delay 1 \
+        --head "$1"
+}
+
+_get_remote_size() {
+    _head_official_url "$1" 2>/dev/null |
+        awk 'BEGIN { IGNORECASE=1 } /^content-length:[[:space:]]*[0-9]+/ { gsub(/\r/, ""); print $2; exit }'
 }
 
 # Print "<version>-<execution_id> <url>" candidates, newest semver first (ties broken by source priority)
@@ -52,8 +73,7 @@ _list_release_candidates() {
             fi
         done < <(
             _fetch_url --compressed "$_download_url" 2>/dev/null |
-                grep -o -E 'https://[^"'\''>[:space:]]+/linux-x64/Antigravity\.tar\.gz' |
-                grep -viE 'antigravity-ide|Antigravity(%20|[ _-])IDE' |
+                grep -o -E 'https://storage\.googleapis\.com/antigravity-public/antigravity-hub/[0-9]+(\.[0-9]+)*-[0-9]+/linux-x64/Antigravity\.tar\.gz' |
                 awk '!seen[$0]++' || true
         )
 
@@ -80,7 +100,10 @@ _list_release_candidates() {
 # Export the resolved build once per invocation so all passes agree without re-querying.
 _resolve_release() {
     local _pin="${ANTIGRAVITY_VERSION:-}"
-    if [[ -n "${_ANTIGRAVITY_RESOLVED:-}" && "${_ANTIGRAVITY_RESOLVED_PIN:-}" == "$_pin" ]]; then
+    local _offline="${ANTIGRAVITY_OFFLINE:-0}"
+    if [[ -n "${_ANTIGRAVITY_RESOLVED:-}" &&
+          "${_ANTIGRAVITY_RESOLVED_PIN:-}" == "$_pin" &&
+          "${_ANTIGRAVITY_RESOLVED_OFFLINE:-}" == "$_offline" ]]; then
         return 0
     fi
 
@@ -94,7 +117,7 @@ _resolve_release() {
             _url=$(_hub_url_for "$_info")
         elif [[ "$_pin" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
             while read -r _cand_info _cand_url; do
-                if [[ "$_cand_info" == "${_pin}-"* ]] && _fetch_url --head -o /dev/null "$_cand_url" 2>/dev/null; then
+                if [[ "$_cand_info" == "${_pin}-"* ]] && _head_official_url "$_cand_url" >/dev/null 2>&1; then
                     _info="$_cand_info"
                     _url="$_cand_url"
                     break
@@ -103,7 +126,7 @@ _resolve_release() {
         fi
     else
         while read -r _cand_info _cand_url; do
-            if _fetch_url --head -o /dev/null "$_cand_url" 2>/dev/null; then
+            if _head_official_url "$_cand_url" >/dev/null 2>&1; then
                 _info="$_cand_info"
                 _url="$_cand_url"
                 mkdir -p "${_offline_cache%/*}" 2>/dev/null &&
@@ -112,9 +135,9 @@ _resolve_release() {
             fi
         done < <(_list_release_candidates)
 
-        if [[ -z "$_info" && -s "$_offline_cache" ]]; then
+        if [[ -z "$_info" && "$_offline" == "1" && -s "$_offline_cache" ]]; then
             read -r _cand_info _cand_url < "$_offline_cache" || true
-            if [[ "$_cand_info" =~ ^[0-9]+(\.[0-9]+)*-[0-9]+$ && "$_cand_url" == https://* ]]; then
+            if [[ "$_cand_info" =~ ^[0-9]+(\.[0-9]+)*-[0-9]+$ ]] && _is_official_tar_url "$_cand_url"; then
                 echo "==> WARNING: Could not reach upstream; reusing cached Antigravity release ${_cand_info}." >&2
                 _info="$_cand_info"
                 _url="$_cand_url"
@@ -125,15 +148,16 @@ _resolve_release() {
     if [[ -n "$_info" && -n "$_url" ]]; then
         export _ANTIGRAVITY_RESOLVED="${_info} ${_url}"
         export _ANTIGRAVITY_RESOLVED_PIN="$_pin"
+        export _ANTIGRAVITY_RESOLVED_OFFLINE="$_offline"
     else
-        unset _ANTIGRAVITY_RESOLVED _ANTIGRAVITY_RESOLVED_PIN
+        unset _ANTIGRAVITY_RESOLVED _ANTIGRAVITY_RESOLVED_PIN _ANTIGRAVITY_RESOLVED_OFFLINE
     fi
 }
 
 _resolve_release
 read -r _release_info _tar_url <<<"${_ANTIGRAVITY_RESOLVED:-}" || true
 pkgver="${_release_info//-/.}"
-pkgver="${pkgver:?could not resolve the latest Antigravity release (offline?); set ANTIGRAVITY_VERSION=<ver>-<execution_id>}"
+pkgver="${pkgver:?could not resolve the latest Antigravity release; set ANTIGRAVITY_OFFLINE=1 to reuse cache or ANTIGRAVITY_VERSION=<ver>-<execution_id>}"
 pkgrel=1
 pkgdesc="Google Antigravity - Agentic Development Platform (Pre-built Binary)"
 arch=('x86_64')
@@ -159,22 +183,30 @@ if [[ "$_use_system_electron" == "true" ]]; then
 fi
 
 prepare() {
+    if ! _is_official_tar_url "$_tar_url"; then
+        error "Refusing to download from non-official URL: ${_tar_url}"
+        return 1
+    fi
+
     local _tar_file="${srcdir}/Antigravity-${_release_info}.tar.gz"
+    local _expected_size
+    _expected_size=$(_get_remote_size "$_tar_url" || true)
 
     # Drop legacy cache file and tarballs left over from previous versions
     rm -f "$srcdir/.antigravity_url_cache"
     find "$srcdir" -maxdepth 1 -name 'Antigravity-*.tar.gz' ! -name "${_tar_file##*/}" -delete
 
-    # Check if archive already exists and is a valid gzip tarball
-    if [[ -f "$_tar_file" ]] && tar -tzf "$_tar_file" >/dev/null 2>&1; then
+    # Check if archive already exists, matches remote size (when known), and is a valid gzip tarball
+    if [[ -f "$_tar_file" ]] &&
+       { [[ -z "$_expected_size" ]] || [[ "$(stat -c '%s' "$_tar_file")" == "$_expected_size" ]]; } &&
+       tar -tzf "$_tar_file" >/dev/null 2>&1; then
         msg2 "Found existing valid archive: ${_tar_file##*/}, skipping re-download."
     else
         msg2 "Downloading latest tarball version: ${_release_info}"
         msg2 "From URL: ${_tar_url//%/%%}"
-        # Attempt resumable download
-        if ! curl -fSL -# \
+        # Attempt resumable HTTPS download without following cross-host redirects
+        if ! curl -fS -# \
             --proto '=https' \
-            --proto-redir '=https' \
             --connect-timeout 15 \
             --retry 3 \
             --retry-delay 2 \
@@ -182,14 +214,20 @@ prepare() {
             -o "$_tar_file" "$_tar_url"; then
             msg2 "Resume failed or server rejected byte ranges; retrying clean download..."
             rm -f "$_tar_file"
-            curl -fSL -# \
+            curl -fS -# \
                 --proto '=https' \
-                --proto-redir '=https' \
                 --connect-timeout 15 \
                 --retry 3 \
                 --retry-delay 2 \
                 -o "$_tar_file" "$_tar_url"
         fi
+    fi
+
+    # Verify downloaded byte count against GCS Content-Length when available
+    if [[ -n "$_expected_size" && "$(stat -c '%s' "$_tar_file")" != "$_expected_size" ]]; then
+        error "Size mismatch for ${_tar_file##*/} (expected ${_expected_size} bytes, got $(stat -c '%s' "$_tar_file"))."
+        rm -f "$_tar_file"
+        return 1
     fi
 
     # Verify tarball integrity before extraction
